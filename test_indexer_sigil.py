@@ -1,5 +1,6 @@
 """Tests for Sigil instrumentation in rag_indexer.py."""
 
+import os
 import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -24,8 +25,8 @@ def _import_indexer():
     return rag_indexer
 
 
-def _ollama_embed_response(dims=10):
-    return {"embedding": [0.1] * dims}
+def _llm_embed_response(dims=10):
+    return {"data": [{"embedding": [0.1] * dims}]}
 
 
 def _make_mock_response(json_data, status_code=200):
@@ -37,11 +38,11 @@ def _make_mock_response(json_data, status_code=200):
 
 
 class TestIndexerEmbedWithSigil:
-    """rag_indexer.ollama_embed() should record a Sigil embedding span."""
+    """rag_indexer.llm_embed() should record a Sigil embedding span."""
 
     @patch("requests.post")
     def test_start_embedding_called_with_correct_model(self, mock_post):
-        mock_post.return_value = _make_mock_response(_ollama_embed_response())
+        mock_post.return_value = _make_mock_response(_llm_embed_response())
 
         mock_recorder = MagicMock()
         mock_recorder.err.return_value = None
@@ -57,17 +58,17 @@ class TestIndexerEmbedWithSigil:
         indexer = _import_indexer()
         indexer._sigil_client = mock_client
 
-        result = indexer.ollama_embed("some text", model="mxbai-embed-large")
+        result = indexer.llm_embed("some text", model="nomic-embed-text")
 
         assert len(result) == 10
         start = fake_start_emb.captured_start
-        assert start.model.provider == "ollama"
-        assert start.model.name == "mxbai-embed-large"
+        assert start.model.provider == "llama.cpp"
+        assert start.model.name == "nomic-embed-text"
         assert start.agent_name == "local-search-indexer"
 
     @patch("requests.post")
     def test_set_result_called_with_embedding_result(self, mock_post):
-        mock_post.return_value = _make_mock_response(_ollama_embed_response(5))
+        mock_post.return_value = _make_mock_response(_llm_embed_response(5))
 
         mock_recorder = MagicMock()
         mock_recorder.err.return_value = None
@@ -82,7 +83,7 @@ class TestIndexerEmbedWithSigil:
         indexer = _import_indexer()
         indexer._sigil_client = mock_client
 
-        indexer.ollama_embed("text")
+        indexer.llm_embed("text")
 
         mock_recorder.set_result.assert_called_once()
         emb_result = mock_recorder.set_result.call_args[0][0]
@@ -108,24 +109,24 @@ class TestIndexerEmbedWithSigil:
         indexer._sigil_client = mock_client
 
         with pytest.raises(Exception, match="connection refused"):
-            indexer.ollama_embed("fail")
+            indexer.llm_embed("fail")
 
         mock_recorder.set_call_error.assert_called_once()
 
     @patch("requests.post")
     def test_embed_without_sigil_returns_normally(self, mock_post):
-        mock_post.return_value = _make_mock_response(_ollama_embed_response(3))
+        mock_post.return_value = _make_mock_response(_llm_embed_response(3))
 
         indexer = _import_indexer()
         indexer._sigil_client = None
 
-        result = indexer.ollama_embed("text")
+        result = indexer.llm_embed("text")
         assert result == [0.1, 0.1, 0.1]
 
     @patch("requests.post")
     def test_model_param_forwarded_to_sigil(self, mock_post):
         """When a custom model is passed, Sigil should see that model name."""
-        mock_post.return_value = _make_mock_response(_ollama_embed_response())
+        mock_post.return_value = _make_mock_response(_llm_embed_response())
 
         mock_recorder = MagicMock()
         mock_recorder.err.return_value = None
@@ -141,9 +142,9 @@ class TestIndexerEmbedWithSigil:
         indexer = _import_indexer()
         indexer._sigil_client = mock_client
 
-        indexer.ollama_embed("text", model="nomic-embed-text")
+        indexer.llm_embed("text", model="custom-embed")
 
-        assert fake_start_emb.captured_start.model.name == "nomic-embed-text"
+        assert fake_start_emb.captured_start.model.name == "custom-embed"
 
 
 class TestIndexerSigilLifecycle:
@@ -165,3 +166,21 @@ class TestIndexerSigilLifecycle:
                 pass
 
         mock_client.shutdown.assert_called_once()
+
+
+def test_discover_files_exclude_globs(tmp_path):
+    indexer = _import_indexer()
+    (tmp_path / "scanned-pdfs").mkdir()
+    (tmp_path / "scanned-pdfs" / "p1.txt").write_text("x")
+    (tmp_path / "proj" / "sub").mkdir(parents=True)
+    (tmp_path / "proj" / "notes.md").write_text("x")
+    (tmp_path / "proj" / "sub" / "a.js").write_text("x")
+    (tmp_path / "other.js").write_text("x")
+
+    found = indexer.discover_files(
+        str(tmp_path), [".txt", ".md", ".js"], [], 10_000,
+        exclude_globs=["*/scanned-pdfs/*", "*/proj/*.js"],
+    )
+
+    names = sorted(os.path.relpath(f, tmp_path) for f in found)
+    assert names == ["other.js", "proj/notes.md"]

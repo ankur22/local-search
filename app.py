@@ -34,9 +34,12 @@ except ImportError:
 
 DEFAULT_DB_DIR = "./chroma_db"
 DEFAULT_COLLECTION = "my_corpus"
-DEFAULT_OLLAMA_URL = "http://localhost:11434"
-DEFAULT_EMBED_MODEL = "mxbai-embed-large"  # must match indexer
-DEFAULT_CHAT_MODEL = "llama3.1"            # must exist in `ollama list`
+DEFAULT_LLM_URL = "http://127.0.0.1:8080"    # llama-server router (chat)
+DEFAULT_EMBED_URL = "http://127.0.0.1:8081"  # llama-server (embeddings)
+DEFAULT_EMBED_MODEL = "nomic-embed-text"     # must match indexer
+DEFAULT_CHAT_MODEL = "qwen3.6-27b-mtp"       # a section in ~/llama-presets.ini
+# nomic-embed-text needs task prefixes; must match rag_indexer's "search_document: "
+EMBED_QUERY_PREFIX = "search_query: "
 DEFAULT_TOP_K = 8
 
 # Retrieval / ranking config
@@ -51,7 +54,8 @@ KW_TOTAL_LIMIT = 200       # global cap on keyword-matched chunks
 
 DB_DIR = os.environ.get("RAG_DB_DIR", DEFAULT_DB_DIR)
 COLLECTION_NAME = os.environ.get("RAG_COLLECTION", DEFAULT_COLLECTION)
-OLLAMA_URL = os.environ.get("OLLAMA_URL", DEFAULT_OLLAMA_URL)
+LLM_URL = os.environ.get("LLM_URL", DEFAULT_LLM_URL)
+EMBED_URL = os.environ.get("EMBED_URL", DEFAULT_EMBED_URL)
 EMBED_MODEL = os.environ.get("RAG_EMBED_MODEL", DEFAULT_EMBED_MODEL)
 CHAT_MODEL = os.environ.get("RAG_CHAT_MODEL", DEFAULT_CHAT_MODEL)
 
@@ -130,15 +134,15 @@ def extract_keywords(q: str) -> List[str]:
     deduped = list(dict.fromkeys(kws))
     return deduped
 
-# ---- Ollama helpers ----
+# ---- llama-server helpers (OpenAI-compatible API) ----
 
-def ollama_embed(text: str) -> List[float]:
+def llm_embed(text: str) -> List[float]:
     ctx = (
         _sigil_client.start_embedding(
             EmbeddingStart(
                 agent_name="local-search",
                 agent_version="0.1.0",
-                model=ModelRef(provider="ollama", name=EMBED_MODEL),
+                model=ModelRef(provider="llama.cpp", name=EMBED_MODEL),
             )
         )
         if _sigil_client is not None
@@ -148,21 +152,16 @@ def ollama_embed(text: str) -> List[float]:
     with ctx as rec:
         try:
             r = requests.post(
-                f"{OLLAMA_URL}/api/embeddings",
-                json={"model": EMBED_MODEL, "prompt": text},
+                f"{EMBED_URL}/v1/embeddings",
+                json={"model": EMBED_MODEL, "input": EMBED_QUERY_PREFIX + text},
                 timeout=60,
             )
             r.raise_for_status()
             js = r.json()
 
-            if "embedding" in js:
-                embedding = js["embedding"]
-            elif "data" in js and js["data"] and "embedding" in js["data"][0]:
-                embedding = js["data"][0]["embedding"]
-            else:
-                raise RuntimeError(
-                    f"Unexpected embeddings response from Ollama: {js}"
-                )
+            if not js.get("data") or "embedding" not in js["data"][0]:
+                raise RuntimeError(f"Unexpected embeddings response: {js}")
+            embedding = js["data"][0]["embedding"]
 
             if rec is not None:
                 rec.set_result(
@@ -175,16 +174,13 @@ def ollama_embed(text: str) -> List[float]:
                 rec.set_call_error(exc)
             raise
 
-def ollama_generate(prompt: str, temperature: float = 0.2) -> str:
-    """
-    Uses /api/generate. If your Ollama prefers /api/chat, you can switch implementation.
-    """
+def llm_generate(prompt: str, temperature: float = 0.2) -> str:
     ctx = (
         _sigil_client.start_generation(
             GenerationStart(
                 agent_name="local-search",
                 agent_version="0.1.0",
-                model=ModelRef(provider="ollama", name=CHAT_MODEL),
+                model=ModelRef(provider="llama.cpp", name=CHAT_MODEL),
                 temperature=temperature,
             )
         )
@@ -195,28 +191,32 @@ def ollama_generate(prompt: str, temperature: float = 0.2) -> str:
     with ctx as rec:
         try:
             r = requests.post(
-                f"{OLLAMA_URL}/api/generate",
+                f"{LLM_URL}/v1/chat/completions",
                 json={
                     "model": CHAT_MODEL,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {"temperature": temperature},
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": temperature,
+                    # thinking makes the generalists ~100x slower for no gain here
+                    "chat_template_kwargs": {"enable_thinking": False},
                 },
-                timeout=180,
+                # first request may download/load a ~18GB model
+                timeout=600,
             )
             r.raise_for_status()
             js = r.json()
-            response_text = js.get("response", "")
+            choice = js["choices"][0]
+            response_text = choice["message"].get("content") or ""
+            usage = js.get("usage", {})
 
             if rec is not None:
                 rec.set_result(
                     input=[user_text_message(prompt)],
                     output=[assistant_text_message(response_text)],
                     usage=TokenUsage(
-                        input_tokens=js.get("prompt_eval_count", 0),
-                        output_tokens=js.get("eval_count", 0),
+                        input_tokens=usage.get("prompt_tokens", 0),
+                        output_tokens=usage.get("completion_tokens", 0),
                     ),
-                    stop_reason=js.get("done_reason", ""),
+                    stop_reason=choice.get("finish_reason", ""),
                     response_model=js.get("model", ""),
                 )
 
@@ -336,7 +336,7 @@ def llm_rerank(question: str, segments: List[Dict[str, Any]]) -> List[Dict[str, 
     )
 
     try:
-        resp = ollama_generate(prompt, temperature=0.0)
+        resp = llm_generate(prompt, temperature=0.0)
         ids: List[int] = []
         for part in resp.strip().split(","):
             part = part.strip()
@@ -525,7 +525,7 @@ def api_query():
     # ---- 2) Fallback to semantic vector search if no keyword segments ----
     if not segments:
         try:
-            qvec = ollama_embed(question)
+            qvec = llm_embed(question)
         except Exception as e:
             return jsonify({"error": f"embedding failed: {e}"}), 500
 
@@ -569,7 +569,7 @@ def api_query():
     prompt = build_prompt(question, segments)
 
     try:
-        answer = ollama_generate(prompt, temperature=temperature)
+        answer = llm_generate(prompt, temperature=temperature)
     except Exception as e:
         return jsonify({"error": f"generation failed: {e}"}), 500
 
@@ -599,4 +599,4 @@ def api_open_file():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
-    app.run(host="0.0.0.0", port=port, debug=True)
+    app.run(host="127.0.0.1", port=port)

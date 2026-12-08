@@ -1,7 +1,7 @@
 # 🧠 Local Search + Hybrid RAG System  
-**Using Ollama + ChromaDB + Flask + Browser UI**
+**Using llama.cpp (llama-server) + ChromaDB + Flask + Browser UI**
 
-This project lets you index local documents (PDF, Markdown, text, code, Office files) and run a **hybrid keyword + vector search** over them, with answers summarised by a local LLM via Ollama.
+This project lets you index local documents (PDF, Markdown, text, code, Office files) and run a **hybrid keyword + vector search** over them, with answers summarised by a local LLM served by llama.cpp's `llama-server` (Unsloth GGUFs from Hugging Face).
 
 Everything runs **100% locally** — no cloud APIs, no external data transfer.
 
@@ -28,25 +28,27 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 1.4 Install and start Ollama
+### 1.4 Start llama-server (two instances)
 
-Download:  
-https://ollama.com/download
+Install the prebuilt macOS arm64 `llama-server` from <https://github.com/ggml-org/llama.cpp/releases> into `~/llama.cpp`. Models are downloaded from Hugging Face on first use.
 
-Start the server:
-
-```bash
-ollama serve
-```
-
-### 1.5 Pull required models
+**Chat** — the router on `:8080`, reading `~/llama-presets.ini` (the app uses the `qwen3.6-27b-mtp` preset → `unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q4_K_XL`):
 
 ```bash
-ollama pull mxbai-embed-large   # embeddings
-ollama pull llama3.1            # chat / reasoning
+~/llama.cpp/llama-server --models-preset ~/llama-presets.ini --models-max 1 \
+  --sleep-idle-seconds 60 --host 127.0.0.1 --port 8080
 ```
 
-You can change these in `rag_indexer.py` / `app.py` via `DEFAULT_EMBED_MODEL` and `DEFAULT_CHAT_MODEL`.
+**Embeddings** — a small dedicated server on `:8081`:
+
+```bash
+~/llama.cpp/llama-server -hf nomic-ai/nomic-embed-text-v1.5-GGUF:Q8_0 --alias nomic-embed-text \
+  --embeddings --ctx-size 2048 --ubatch-size 2048 --batch-size 2048 --host 127.0.0.1 --port 8081
+```
+
+On this machine both start at login via LaunchAgents (`com.local.llama-server`, `com.example.llama-embed`), as does the app (`com.example.local-search`).
+
+Override with env vars: `LLM_URL`, `EMBED_URL`, `RAG_CHAT_MODEL`, `RAG_EMBED_MODEL`. The embedding model must match the one the index was built with.
 
 ---
 
@@ -59,17 +61,18 @@ The indexer supports scanning **multiple root folders**, extracting text, chunki
 ```bash
 source .venv/bin/activate
 
-python rag_indexer.py   --root ~/obsidian/work   --root ~/Documents/manuals   --root ~/go/src/github.com/grafana/k6   --db ./chroma_db   --collection my_corpus   --embed-model mxbai-embed-large   --use-tokens --chunk-tokens 256 --overlap-tokens 64
+python rag_indexer.py   --root ~/obsidian/work   --root ~/Documents/manuals   --root ~/go/src/github.com/grafana/k6   --db ./chroma_db   --collection my_corpus   --embed-model nomic-embed-text   --use-tokens --chunk-tokens 256 --overlap-tokens 64
 ```
 
 ### 2.2 What this does
 
 - Recursively scans each `--root` folder  
 - Skips large files and common build/venv dirs  
+- Skips any path matching `--exclude-glob` (e.g. `--exclude-glob '*/Projects/scanned-pdfs/*' '*/Projects/some-project/*.js'`); previously indexed files that now match are pruned from the index  
 - Extracts text from:
   - `.pdf`, `.md`, `.txt`, `.docx`, `.pptx`, `.xlsx`, `.html/.htm`, many code file types  
 - Cleans and chunks text (token-aware if `--use-tokens` is set)  
-- Embeds each chunk via Ollama (`/api/embeddings`)  
+- Embeds each chunk via llama-server (`/v1/embeddings`, with nomic's `search_document: ` prefix)  
 - Stores:
   - **document text**
   - **embeddings**
@@ -90,7 +93,7 @@ To wipe and rebuild the index:
 ```bash
 rm -rf ./chroma_db
 
-python rag_indexer.py   --root ~/obsidian/work   --root ~/Documents/manuals   --root ~/go/src/github.com/grafana/k6   --db ./chroma_db   --collection my_corpus   --embed-model mxbai-embed-large   --use-tokens --chunk-tokens 256 --overlap-tokens 64   --refresh-all
+python rag_indexer.py   --root ~/obsidian/work   --root ~/Documents/manuals   --root ~/go/src/github.com/grafana/k6   --db ./chroma_db   --collection my_corpus   --embed-model nomic-embed-text   --use-tokens --chunk-tokens 256 --overlap-tokens 64   --refresh-all
 ```
 
 ---
@@ -122,7 +125,7 @@ If keyword matches exist, these segments are used as context for the LLM.
 
 If **no keyword-based matches** are found, the system falls back to **semantic vector search**:
 
-1. The full query is embedded via Ollama.
+1. The full query is embedded via llama-server (with nomic's `search_query: ` prefix).
 2. Chroma `query()` retrieves the top-k most similar chunks.
 3. Neighboring chunks are merged into segments.
 4. Segments are mildly re-ordered using keyword presence (if any keywords were extracted).
@@ -172,8 +175,8 @@ python app.py
 
 When `SIGIL_GENERATION_EXPORT_ENDPOINT` is set and `sigil-sdk` is installed, both `app.py` and `rag_indexer.py` will record:
 
-- **Generation spans** for every LLM call (`ollama_generate`) with input/output messages, token usage, latency, model, and stop reason
-- **Embedding spans** for every embedding call (`ollama_embed`) with model and input count
+- **Generation spans** for every LLM call (`llm_generate`) with input/output messages, token usage, latency, model, and stop reason
+- **Embedding spans** for every embedding call (`llm_embed`) with model and input count
 - **OTEL metrics** (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`) when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
 
 When neither variable is set, the app behaves identically to before — zero overhead.
@@ -219,7 +222,7 @@ You can change the editor command in `app.py` if you prefer VS Code or another e
 
 ## 🔐 6. Privacy
 
-- Ollama runs fully **locally** on `http://localhost:11434`  
+- llama-server runs fully **locally** on `http://127.0.0.1:8080` (chat) and `:8081` (embeddings)  
 - ChromaDB stores vectors/text under `./chroma_db`  
 - Flask serves `http://localhost:8000` only on your machine  
 - The browser talks to your own backend only  
@@ -239,21 +242,19 @@ rm -rf ./chroma_db
 
 Then re-run `rag_indexer.py`.
 
-### 7.2 Ensure Ollama is running
+### 7.2 Ensure llama-server is running
 
 ```bash
-ollama ps
+curl -s 127.0.0.1:8080/health; curl -s 127.0.0.1:8081/health
 ```
 
-You should see your models present (or at least `ollama serve` running).
-
-### 7.3 Check installed models
+### 7.3 Check available models
 
 ```bash
-ollama list
+curl -s 127.0.0.1:8080/v1/models | jq -r '.data[].id'
 ```
 
-Ensure `mxbai-embed-large` and `llama3.1` are present (or adjust the defaults in the scripts).
+Ensure `qwen3.6-27b-mtp` is listed (or set `RAG_CHAT_MODEL`).
 
 ### 7.4 If embeddings fail
 
@@ -294,7 +295,7 @@ pip install -r requirements.txt
 ```bash
 rm -rf ./chroma_db
 
-python rag_indexer.py   --root ~/obsidian/work   --root ~/Documents/manuals   --root ~/go/src/github.com/grafana/k6   --db ./chroma_db   --collection my_corpus   --embed-model mxbai-embed-large   --use-tokens --chunk-tokens 256 --overlap-tokens 64   --refresh-all
+python rag_indexer.py   --root ~/obsidian/work   --root ~/Documents/manuals   --root ~/go/src/github.com/grafana/k6   --db ./chroma_db   --collection my_corpus   --embed-model nomic-embed-text   --use-tokens --chunk-tokens 256 --overlap-tokens 64   --refresh-all
 ```
 
 ### Run server
@@ -348,7 +349,7 @@ python app.py
 SIGIL_GENERATION_EXPORT_ENDPOINT=http://localhost:8080/api/v1/generations:export \
 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
 python rag_indexer.py --root ~/obsidian/work --db ./chroma_db --collection my_corpus \
-  --embed-model mxbai-embed-large --use-tokens --chunk-tokens 256 --overlap-tokens 64
+  --embed-model nomic-embed-text --use-tokens --chunk-tokens 256 --overlap-tokens 64
 ```
 
 ### 9.4 What you'll see in Grafana

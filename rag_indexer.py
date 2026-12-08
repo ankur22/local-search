@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -40,8 +41,10 @@ _sigil_client = None
 
 # ------------------------ Config ------------------------
 
-DEFAULT_EMBED_MODEL = "mxbai-embed-large"
-DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_EMBED_MODEL = "nomic-embed-text"
+DEFAULT_EMBED_URL = "http://127.0.0.1:8081"  # llama-server with --embeddings
+# nomic-embed-text needs task prefixes; must match app.py's "search_query: "
+EMBED_DOC_PREFIX = "search_document: "
 DEFAULT_DB_DIR = "./chroma_db"
 DEFAULT_COLLECTION = "my_corpus"
 
@@ -240,12 +243,12 @@ def chunk_text_tokens(s: str, target_tokens: int, overlap_tokens: int) -> List[s
         i += step
     return out
 
-# ------------------------ Embeddings (Ollama) ------------------------
+# ------------------------ Embeddings (llama-server) ------------------------
 
-def ollama_embed(
+def llm_embed(
     text: str,
     model: str = DEFAULT_EMBED_MODEL,
-    base_url: str = DEFAULT_OLLAMA_URL,
+    base_url: str = DEFAULT_EMBED_URL,
     timeout: int = 60,
 ) -> List[float]:
     ctx = (
@@ -253,7 +256,7 @@ def ollama_embed(
             EmbeddingStart(
                 agent_name="local-search-indexer",
                 agent_version="0.1.0",
-                model=ModelRef(provider="ollama", name=model),
+                model=ModelRef(provider="llama.cpp", name=model),
             )
         )
         if _sigil_client is not None
@@ -263,21 +266,16 @@ def ollama_embed(
     with ctx as rec:
         try:
             r = requests.post(
-                f"{base_url}/api/embeddings",
-                json={"model": model, "prompt": text},
+                f"{base_url}/v1/embeddings",
+                json={"model": model, "input": EMBED_DOC_PREFIX + text},
                 timeout=timeout,
             )
             r.raise_for_status()
             js = r.json()
 
-            if "embedding" in js:
-                embedding = js["embedding"]
-            elif "data" in js and js["data"] and "embedding" in js["data"][0]:
-                embedding = js["data"][0]["embedding"]
-            else:
-                raise RuntimeError(
-                    f"Unexpected embeddings response from Ollama: {js}"
-                )
+            if not js.get("data") or "embedding" not in js["data"][0]:
+                raise RuntimeError(f"Unexpected embeddings response: {js}")
+            embedding = js["data"][0]["embedding"]
 
             if rec is not None:
                 rec.set_result(
@@ -297,8 +295,10 @@ def discover_files(
     include_exts: Iterable[str],
     exclude_dirs: Iterable[str],
     max_bytes: int,
+    exclude_globs: Iterable[str] = (),
 ) -> List[str]:
     include_exts = {e.lower() for e in include_exts}
+    exclude_globs = [os.path.expanduser(g) for g in exclude_globs]
     exclude_dirs = {d.lower() for d in exclude_dirs}
     paths: List[str] = []
 
@@ -311,6 +311,8 @@ def discover_files(
             ext = os.path.splitext(fn)[1].lower()
             if ext in include_exts:
                 full = os.path.join(dirpath, fn)
+                if any(fnmatch.fnmatch(full, g) for g in exclude_globs):
+                    continue
                 try:
                     if os.path.getsize(full) <= max_bytes:
                         paths.append(full)
@@ -399,7 +401,7 @@ def refresh_document(
     chunk_tokens: int,
     overlap_tokens: int,
     embed_model: str,
-    ollama_url: str,
+    embed_url: str,
 ):
     # Delete old chunks for this document
     collection.delete(where={"doc_id": doc_id})
@@ -424,7 +426,7 @@ def refresh_document(
     for idx, ch in enumerate(chunks):
         chunk_id = make_chunk_id(doc_id, idx)
         try:
-            emb = ollama_embed(ch, embed_model, ollama_url)
+            emb = llm_embed(ch, embed_model, embed_url)
         except Exception as e:
             failed += 1
             snippet = ch[:200].replace("\n", "\\n")
@@ -469,20 +471,21 @@ def index_path(
     include_exts: List[str],
     exclude_dirs: List[str],
     max_file_bytes: int,
+    exclude_globs: List[str],
     use_tokens: bool,
     chunk_chars: int,
     overlap_chars: int,
     chunk_tokens: int,
     overlap_tokens: int,
     embed_model: str,
-    ollama_url: str,
+    embed_url: str,
     refresh_all: bool,
     prune_missing: bool,
 ):
     files: List[str] = []
     for root in roots:
         files.extend(
-            discover_files(root, include_exts, exclude_dirs, max_file_bytes)
+            discover_files(root, include_exts, exclude_dirs, max_file_bytes, exclude_globs)
         )
 
     if not files:
@@ -526,7 +529,7 @@ def index_path(
             chunk_tokens=chunk_tokens,
             overlap_tokens=overlap_tokens,
             embed_model=embed_model,
-            ollama_url=ollama_url,
+            embed_url=embed_url,
         )
 
     if prune_missing:
@@ -545,7 +548,7 @@ def index_path(
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Index local documents into Chroma using Ollama embeddings."
+        description="Index local documents into Chroma using llama-server embeddings."
     )
     ap.add_argument(
         "--root",
@@ -559,6 +562,8 @@ def main():
                     help=f"File extensions to include (e.g. .pdf .md .docx). Default: {DEFAULT_INCLUDE_EXTS}")
     ap.add_argument("--exclude-dir", nargs="*", default=DEFAULT_EXCLUDE_DIRS,
                     help=f"Directory basenames to skip. Default: {DEFAULT_EXCLUDE_DIRS}")
+    ap.add_argument("--exclude-glob", nargs="*", default=[],
+                    help="Full-path globs to skip, e.g. '*/scanned-pdfs/*' '*/some-project/*.js'")
     ap.add_argument("--max-file-bytes", type=int, default=MAX_FILE_BYTES_DEFAULT,
                     help="Skip files larger than this size (bytes)")
 
@@ -574,9 +579,9 @@ def main():
                     help="Token overlap between chunks (with --use-tokens)")
 
     ap.add_argument("--embed-model", default=DEFAULT_EMBED_MODEL,
-                    help="Ollama embedding model name")
-    ap.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL,
-                    help="Base URL for Ollama (e.g. http://localhost:11434)")
+                    help="Embedding model name (llama-server alias)")
+    ap.add_argument("--embed-url", default=DEFAULT_EMBED_URL,
+                    help="Base URL for the embeddings llama-server (e.g. http://127.0.0.1:8081)")
 
     ap.add_argument("--refresh-all", action="store_true",
                     help="Reindex all files even if unchanged")
@@ -630,13 +635,14 @@ def main():
             include_exts=args.include_ext,
             exclude_dirs=args.exclude_dir,
             max_file_bytes=args.max_file_bytes,
+            exclude_globs=args.exclude_glob,
             use_tokens=args.use_tokens,
             chunk_chars=args.chunk_chars,
             overlap_chars=args.overlap_chars,
             chunk_tokens=args.chunk_tokens,
             overlap_tokens=args.overlap_tokens,
             embed_model=args.embed_model,
-            ollama_url=args.ollama_url,
+            embed_url=args.embed_url,
             refresh_all=args.refresh_all,
             prune_missing=not args.no_prune_missing,
         )

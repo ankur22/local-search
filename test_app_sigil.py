@@ -30,19 +30,16 @@ def _import_app():
     return app
 
 
-def _ollama_generate_response(text="Hello world", model="llama3.1"):
+def _llm_generate_response(text="Hello world", model="qwen3.6-27b-mtp"):
     return {
         "model": model,
-        "response": text,
-        "done": True,
-        "done_reason": "stop",
-        "prompt_eval_count": 42,
-        "eval_count": 15,
+        "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 42, "completion_tokens": 15},
     }
 
 
-def _ollama_embed_response(dims=10):
-    return {"embedding": [0.1] * dims}
+def _llm_embed_response(dims=10):
+    return {"data": [{"embedding": [0.1] * dims}]}
 
 
 def _make_mock_response(json_data, status_code=200):
@@ -53,12 +50,12 @@ def _make_mock_response(json_data, status_code=200):
     return mock_resp
 
 
-class TestOllamaGenerateWithSigil:
-    """ollama_generate() should record a Sigil generation span when client is active."""
+class TestLlmGenerateWithSigil:
+    """llm_generate() should record a Sigil generation span when client is active."""
 
     @patch("requests.post")
     def test_start_generation_called_with_correct_model(self, mock_post):
-        mock_post.return_value = _make_mock_response(_ollama_generate_response())
+        mock_post.return_value = _make_mock_response(_llm_generate_response())
 
         mock_recorder = MagicMock()
         mock_recorder.err.return_value = None
@@ -74,17 +71,17 @@ class TestOllamaGenerateWithSigil:
         app = _import_app()
         app._sigil_client = mock_client
 
-        app.ollama_generate("What is 2+2?", temperature=0.5)
+        app.llm_generate("What is 2+2?", temperature=0.5)
 
         start = fake_start_gen.captured_start
-        assert start.model.provider == "ollama"
+        assert start.model.provider == "llama.cpp"
         assert start.model.name == app.CHAT_MODEL
         assert start.agent_name == "local-search"
 
     @patch("requests.post")
     def test_set_result_called_with_messages(self, mock_post):
         mock_post.return_value = _make_mock_response(
-            _ollama_generate_response("The answer is 4")
+            _llm_generate_response("The answer is 4")
         )
 
         mock_recorder = MagicMock()
@@ -100,7 +97,7 @@ class TestOllamaGenerateWithSigil:
         app = _import_app()
         app._sigil_client = mock_client
 
-        result = app.ollama_generate("What is 2+2?")
+        result = app.llm_generate("What is 2+2?")
 
         assert result == "The answer is 4"
         mock_recorder.set_result.assert_called_once()
@@ -111,7 +108,7 @@ class TestOllamaGenerateWithSigil:
     @patch("requests.post")
     def test_set_result_includes_token_usage(self, mock_post):
         mock_post.return_value = _make_mock_response(
-            _ollama_generate_response("answer")
+            _llm_generate_response("answer")
         )
 
         mock_recorder = MagicMock()
@@ -127,7 +124,7 @@ class TestOllamaGenerateWithSigil:
         app = _import_app()
         app._sigil_client = mock_client
 
-        app.ollama_generate("question")
+        app.llm_generate("question")
 
         call_kwargs = mock_recorder.set_result.call_args
         usage = call_kwargs.kwargs.get("usage")
@@ -138,7 +135,7 @@ class TestOllamaGenerateWithSigil:
     @patch("requests.post")
     def test_set_result_includes_stop_reason(self, mock_post):
         mock_post.return_value = _make_mock_response(
-            _ollama_generate_response("answer")
+            _llm_generate_response("answer")
         )
 
         mock_recorder = MagicMock()
@@ -154,7 +151,7 @@ class TestOllamaGenerateWithSigil:
         app = _import_app()
         app._sigil_client = mock_client
 
-        app.ollama_generate("question")
+        app.llm_generate("question")
 
         call_kwargs = mock_recorder.set_result.call_args
         assert call_kwargs.kwargs.get("stop_reason") == "stop"
@@ -179,29 +176,29 @@ class TestOllamaGenerateWithSigil:
         app._sigil_client = mock_client
 
         with pytest.raises(Exception, match="HTTP 500"):
-            app.ollama_generate("fail prompt")
+            app.llm_generate("fail prompt")
 
         mock_recorder.set_call_error.assert_called_once()
 
     @patch("requests.post")
     def test_generate_without_sigil_returns_normally(self, mock_post):
         mock_post.return_value = _make_mock_response(
-            _ollama_generate_response("plain answer")
+            _llm_generate_response("plain answer")
         )
 
         app = _import_app()
         app._sigil_client = None
 
-        result = app.ollama_generate("hello")
+        result = app.llm_generate("hello")
         assert result == "plain answer"
 
 
-class TestOllamaEmbedWithSigil:
-    """ollama_embed() should record a Sigil embedding span when client is active."""
+class TestLlmEmbedWithSigil:
+    """llm_embed() should record a Sigil embedding span when client is active."""
 
     @patch("requests.post")
     def test_start_embedding_called_with_correct_model(self, mock_post):
-        mock_post.return_value = _make_mock_response(_ollama_embed_response())
+        mock_post.return_value = _make_mock_response(_llm_embed_response())
 
         mock_recorder = MagicMock()
         mock_recorder.err.return_value = None
@@ -217,17 +214,17 @@ class TestOllamaEmbedWithSigil:
         app = _import_app()
         app._sigil_client = mock_client
 
-        embedding = app.ollama_embed("some text")
+        embedding = app.llm_embed("some text")
 
         assert len(embedding) == 10
         start = fake_start_emb.captured_start
-        assert start.model.provider == "ollama"
+        assert start.model.provider == "llama.cpp"
         assert start.model.name == app.EMBED_MODEL
         assert start.agent_name == "local-search"
 
     @patch("requests.post")
     def test_set_result_called_with_embedding_result(self, mock_post):
-        mock_post.return_value = _make_mock_response(_ollama_embed_response(5))
+        mock_post.return_value = _make_mock_response(_llm_embed_response(5))
 
         mock_recorder = MagicMock()
         mock_recorder.err.return_value = None
@@ -242,7 +239,7 @@ class TestOllamaEmbedWithSigil:
         app = _import_app()
         app._sigil_client = mock_client
 
-        app.ollama_embed("text")
+        app.llm_embed("text")
 
         mock_recorder.set_result.assert_called_once()
         emb_result = mock_recorder.set_result.call_args[0][0]
@@ -268,16 +265,16 @@ class TestOllamaEmbedWithSigil:
         app._sigil_client = mock_client
 
         with pytest.raises(Exception, match="timeout"):
-            app.ollama_embed("fail")
+            app.llm_embed("fail")
 
         mock_recorder.set_call_error.assert_called_once()
 
     @patch("requests.post")
     def test_embed_without_sigil_returns_normally(self, mock_post):
-        mock_post.return_value = _make_mock_response(_ollama_embed_response(3))
+        mock_post.return_value = _make_mock_response(_llm_embed_response(3))
 
         app = _import_app()
         app._sigil_client = None
 
-        result = app.ollama_embed("text")
+        result = app.llm_embed("text")
         assert result == [0.1, 0.1, 0.1]
