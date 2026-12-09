@@ -37,7 +37,7 @@ DEFAULT_COLLECTION = "my_corpus"
 DEFAULT_LLM_URL = "http://127.0.0.1:8080"    # llama-server router (chat)
 DEFAULT_EMBED_URL = "http://127.0.0.1:8081"  # llama-server (embeddings)
 DEFAULT_EMBED_MODEL = "nomic-embed-text"     # must match indexer
-DEFAULT_CHAT_MODEL = "qwen3.6-27b-mtp"       # a section in ~/llama-presets.ini
+DEFAULT_CHAT_MODEL = "qwen4-35b-a3b"         # a section in ~/llama-presets.ini
 # nomic-embed-text needs task prefixes; must match rag_indexer's "search_document: "
 EMBED_QUERY_PREFIX = "search_query: "
 DEFAULT_TOP_K = 8

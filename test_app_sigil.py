@@ -30,7 +30,7 @@ def _import_app():
     return app
 
 
-def _llm_generate_response(text="Hello world", model="qwen3.6-27b-mtp"):
+def _llm_generate_response(text="Hello world", model="qwen4-35b-a3b"):
     return {
         "model": model,
         "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],

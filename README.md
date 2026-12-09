@@ -32,7 +32,7 @@ pip install -r requirements.txt
 
 Install the prebuilt macOS arm64 `llama-server` from <https://github.com/ggml-org/llama.cpp/releases> into `~/llama.cpp`. Models are downloaded from Hugging Face on first use.
 
-**Chat** — the router on `:8080`, reading `~/llama-presets.ini` (the app uses the `qwen3.6-27b-mtp` preset → `unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q4_K_XL`):
+**Chat** — the router on `:8080`, reading `~/llama-presets.ini` (the app uses the `qwen4-35b-a3b` preset → `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS`, non-thinking; needs llama.cpp b13075+):
 
 ```bash
 ~/llama.cpp/llama-server --models-preset ~/llama-presets.ini --models-max 1 \
@@ -254,7 +254,7 @@ curl -s 127.0.0.1:8080/health; curl -s 127.0.0.1:8081/health
 curl -s 127.0.0.1:8080/v1/models | jq -r '.data[].id'
 ```
 
-Ensure `qwen3.6-27b-mtp` is listed (or set `RAG_CHAT_MODEL`).
+Ensure `qwen4-35b-a3b` is listed (or set `RAG_CHAT_MODEL`).
 
 ### 7.4 If embeddings fail
 
