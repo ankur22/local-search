@@ -48,9 +48,6 @@ MAX_CONTEXT_SEGMENTS = 8   # how many merged segments to feed to the LLM
 NEIGHBOR_JOIN_GAP = 1      # join chunks from same doc if indices differ by <= this
 RERANK_WITH_LLM = False    # optional extra rerank using the LLM (slower)
 
-# Keyword search limits
-KW_PER_KEYWORD_LIMIT = 40  # max chunks per keyword
-KW_TOTAL_LIMIT = 200       # global cap on keyword-matched chunks
 
 DB_DIR = os.environ.get("RAG_DB_DIR", DEFAULT_DB_DIR)
 COLLECTION_NAME = os.environ.get("RAG_COLLECTION", DEFAULT_COLLECTION)
@@ -313,6 +310,37 @@ def merge_neighbor_chunks(
 
     return merged
 
+def expand_with_neighbors(segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Add the chunk just before and just after each segment, so text that
+    continues past a match (tables, lists, sections) reaches the LLM.
+    """
+    wanted: List[str] = []
+    for seg in segments:
+        first, last = seg["chunks"][0]["meta"], seg["chunks"][-1]["meta"]
+        doc_id = first.get("doc_id")
+        lo, hi = first.get("chunk_index", 0), last.get("chunk_index", 0)
+        if lo > 0:
+            wanted.append(f"{doc_id}#chunk:{lo - 1}")
+        if hi < last.get("total_chunks", 0) - 1:
+            wanted.append(f"{doc_id}#chunk:{hi + 1}")
+    if not wanted:
+        return segments
+
+    try:
+        res = collection.get(ids=wanted, include=["documents"])
+    except Exception:
+        return segments
+    by_id = dict(zip(res.get("ids") or [], res.get("documents") or []))
+
+    for seg in segments:
+        first, last = seg["chunks"][0]["meta"], seg["chunks"][-1]["meta"]
+        doc_id = first.get("doc_id")
+        before = by_id.get(f"{doc_id}#chunk:{first.get('chunk_index', 0) - 1}")
+        after = by_id.get(f"{doc_id}#chunk:{last.get('chunk_index', 0) + 1}")
+        seg["text"] = "\n\n".join(p for p in (before, seg["text"], after) if p)
+    return segments
+
 def llm_rerank(question: str, segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Simple reranker: ask the LLM which segments are most relevant.
@@ -352,61 +380,6 @@ def llm_rerank(question: str, segments: List[Dict[str, Any]]) -> List[Dict[str, 
     ordered = [seg_by_id[i] for i in ids if i in seg_by_id]
     remaining = [s for s in segments if s["id"] not in ids]
     return ordered + remaining
-
-# ---- Keyword search over Chroma ----
-
-def keyword_search(keywords: List[str]) -> List[Dict[str, Any]]:
-    """
-    Keyword-first search: find chunks whose document text contains any of the keywords.
-    Uses Chroma's where_document $contains filter via .query().
-    Returns a list of {doc, meta, kw_hits}.
-    """
-    matches: List[Dict[str, Any]] = []
-    seen: set = set()
-
-    for kw in keywords:
-        try:
-            res = collection.query(
-                query_texts=[kw],                 # simple query to satisfy API
-                n_results=KW_PER_KEYWORD_LIMIT,   # per-keyword cap
-                where_document={"$contains": kw},
-                include=["documents", "metadatas", "distances"],
-            )
-        except Exception:
-            continue
-
-        docs = res.get("documents", [[]])[0]
-        metas = res.get("metadatas", [[]])[0]
-
-        for doc, meta in zip(docs, metas):
-            doc_id = meta.get("doc_id")
-            chunk_index = meta.get("chunk_index", 0)
-            key = (doc_id, chunk_index)
-            if key in seen:
-                continue
-            seen.add(key)
-
-            text_lower = doc.lower()
-            kw_hits = sum(text_lower.count(k) for k in keywords)
-            if kw_hits <= 0:
-                continue
-
-            matches.append({
-                "doc": doc,
-                "meta": meta,
-                "kw_hits": kw_hits,
-            })
-
-            if len(matches) >= KW_TOTAL_LIMIT:
-                break
-
-        if len(matches) >= KW_TOTAL_LIMIT:
-            break
-
-    # Sort by total keyword hits (desc)
-    matches.sort(key=lambda x: x["kw_hits"], reverse=True)
-    return matches
-
 
 # ---- Prompt & sources helpers ----
 
@@ -490,80 +463,48 @@ def api_query():
 
     keywords = extract_keywords(question)
 
-    segments: List[Dict[str, Any]] = []
+    # ---- Semantic vector search, re-ranked by keyword hits ----
+    try:
+        qvec = llm_embed(question)
+    except Exception as e:
+        return jsonify({"error": f"embedding failed: {e}"}), 500
 
-    # ---- 1) Keyword-first search ----
+    top_k = max(user_k, BASE_TOP_K)
+    try:
+        results = collection.query(
+            query_embeddings=[qvec],
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"],
+        )
+    except Exception as e:
+        return jsonify({"error": f"chroma query failed: {e}"}), 500
+
+    docs = results.get("documents", [[]])[0]
+    metas = results.get("metadatas", [[]])[0]
+    dists = results.get("distances", [[]])[0]
+
+    if not docs:
+        return jsonify({
+            "answer": "I couldn't find anything in your index for that.",
+            "sources": [],
+        })
+
+    segments = merge_neighbor_chunks(docs, metas, dists)
+
     if keywords:
-        kw_matches = keyword_search(keywords)
-        if kw_matches:
-            docs = [m["doc"] for m in kw_matches]
-            metas = [m["meta"] for m in kw_matches]
-            # distances are dummy here; we rank by keyword hits later
-            dists = [1.0 for _ in kw_matches]
+        for seg in segments:
+            text_lower = seg["text"].lower()
+            hits = sum(text_lower.count(k) for k in keywords)
+            seg["keyword_hits"] = hits
+        segments.sort(key=lambda s: (-s.get("keyword_hits", 0), s["best_dist"]))
 
-            segments = merge_neighbor_chunks(docs, metas, dists)
-
-            # propagate keyword hits into segments
-            kw_hits_by_key: Dict[Any, int] = {}
-            for m in kw_matches:
-                meta = m["meta"]
-                key = (meta.get("doc_id"), meta.get("chunk_index", 0))
-                kw_hits_by_key[key] = m["kw_hits"]
-
-            for seg in segments:
-                total_hits = 0
-                for ch in seg["chunks"]:
-                    meta = ch["meta"]
-                    key = (meta.get("doc_id"), meta.get("chunk_index", 0))
-                    total_hits += kw_hits_by_key.get(key, 0)
-                seg["keyword_hits"] = total_hits
-
-            # sort segments: most keyword hits first, then best_dist
-            segments.sort(key=lambda s: (-s.get("keyword_hits", 0), s["best_dist"]))
-            segments = segments[:MAX_CONTEXT_SEGMENTS]
-
-    # ---- 2) Fallback to semantic vector search if no keyword segments ----
-    if not segments:
-        try:
-            qvec = llm_embed(question)
-        except Exception as e:
-            return jsonify({"error": f"embedding failed: {e}"}), 500
-
-        top_k = max(user_k, BASE_TOP_K)
-        try:
-            results = collection.query(
-                query_embeddings=[qvec],
-                n_results=top_k,
-                include=["documents", "metadatas", "distances"],
-            )
-        except Exception as e:
-            return jsonify({"error": f"chroma query failed: {e}"}), 500
-
-        docs = results.get("documents", [[]])[0]
-        metas = results.get("metadatas", [[]])[0]
-        dists = results.get("distances", [[]])[0]
-
-        if not docs:
-            return jsonify({
-                "answer": "I couldn't find anything in your index for that.",
-                "sources": [],
-            })
-
-        segments = merge_neighbor_chunks(docs, metas, dists)
-
-        # Even for vector search, we can still apply simple keyword boosting
-        if keywords:
-            for seg in segments:
-                text_lower = seg["text"].lower()
-                hits = sum(text_lower.count(k) for k in keywords)
-                seg["keyword_hits"] = hits
-            segments.sort(key=lambda s: (-s.get("keyword_hits", 0), s["best_dist"]))
-
-        segments = segments[:MAX_CONTEXT_SEGMENTS]
+    segments = segments[:MAX_CONTEXT_SEGMENTS]
 
     # ---- Optional LLM-based reranking ----
     if RERANK_WITH_LLM:
         segments = llm_rerank(question, segments)
+
+    segments = expand_with_neighbors(segments)
 
     # ---- Build answer ----
     prompt = build_prompt(question, segments)

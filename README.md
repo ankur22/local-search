@@ -46,7 +46,7 @@ Install the prebuilt macOS arm64 `llama-server` from <https://github.com/ggml-or
   --embeddings --ctx-size 2048 --ubatch-size 2048 --batch-size 2048 --host 127.0.0.1 --port 8081
 ```
 
-On this machine both start at login via LaunchAgents (`com.local.llama-server`, `com.example.llama-embed`), as does the app (`com.example.local-search`).
+On this machine both start at login via LaunchAgents (`com.local.llama-server`, `com.example.llama-embed`), as does the app (`com.example.local-search`). `com.example.local-search-index` re-indexes nightly at 03:00 (incremental, with the exclude globs) and then restarts the app, which otherwise keeps its already-open view of the index.
 
 Override with env vars: `LLM_URL`, `EMBED_URL`, `RAG_CHAT_MODEL`, `RAG_EMBED_MODEL`. The embedding model must match the one the index was built with.
 
@@ -98,38 +98,16 @@ python rag_indexer.py   --root ~/obsidian/work   --root ~/Documents/manuals   --
 
 ---
 
-## 🔍 3. How Search Works (Hybrid Keyword + Vector)
-
-The backend implements a **hybrid retrieval strategy**:
-
-### 3.1 Keyword-first behaviour
-
-1. Your query is parsed into **keywords** (e.g.:
-   - `prometheus`, `ql`, `health`, `check`
-   - `getby`
-   - `v1.3.0`
-2. For each keyword, Chroma is queried with `where_document={"$contains": kw}` to find chunks whose **text** contains that keyword.
-3. All matching chunks are:
-   - deduplicated
-   - scored by how many keyword hits they contain
-   - limited to a safe maximum (configurable)
-
-4. Neighboring chunks from the same file are **merged** into larger segments so context isn’t cut mid-sentence/section.
-5. Segments are sorted:
-   - first by keyword hit count (desc),
-   - then by a simple distance score (if available).
-
-If keyword matches exist, these segments are used as context for the LLM.
-
-### 3.2 Semantic fallback
-
-If **no keyword-based matches** are found, the system falls back to **semantic vector search**:
+## 🔍 3. How Search Works (Semantic + Keyword Re-ranking)
 
 1. The full query is embedded via llama-server (with nomic's `search_query: ` prefix).
 2. Chroma `query()` retrieves the top-k most similar chunks.
-3. Neighboring chunks are merged into segments.
-4. Segments are mildly re-ordered using keyword presence (if any keywords were extracted).
-5. These segments become the context for the LLM.
+3. Adjacent retrieved chunks from the same file are **merged** into segments.
+4. Segments are re-ordered by how often the query's **keywords** appear in them (e.g. `getby`, `v1.3.0`), then by vector distance; the top `MAX_CONTEXT_SEGMENTS` are kept.
+5. Each segment is **extended with the chunk just before and just after it**, so tables, lists and sections that continue past the match aren't cut off.
+6. These segments become the context for the LLM.
+
+A keyword-first path (match chunks by `$contains`, rank by keyword-hit count) was tried and removed: counting hits of common words like "local" or "model" ranked noisy files above the relevant note.
 
 ### 3.3 LLM prompt
 
@@ -272,9 +250,8 @@ Try:
 
 You can tweak in `app.py`:
 
-- `KW_PER_KEYWORD_LIMIT` / `KW_TOTAL_LIMIT` for how many matches are considered  
 - `MAX_CONTEXT_SEGMENTS` for how many merged segments go into context  
-- `BASE_TOP_K` for semantic fallback retrieval depth  
+- `BASE_TOP_K` for retrieval depth  
 - Turn on `RERANK_WITH_LLM = True` to let the LLM re-order segments for trickier questions (slower, but sometimes nicer).
 
 ---
